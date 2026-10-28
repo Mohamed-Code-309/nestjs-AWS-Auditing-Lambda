@@ -2,6 +2,7 @@ import { Controller, Get, Post, Body, Patch, Param, Delete, Query, UploadedFile,
 import { S3Service } from './s3.service';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { Response } from 'express';
+import 'multer';
 
 @Controller('s3')
 export class S3Controller {
@@ -49,11 +50,11 @@ export class S3Controller {
     return this.s3Service.downloadFromBucket(bucket, fileName);
   }
 
-  // 7. Upload file via buffer (from form (form-data))
+  // 7. Upload file via buffer (from (form-data))
   @Post('upload')
   @UseInterceptors(FileInterceptor('file'))
   async uploadFile(
-    @UploadedFile() file: any, //Express.Multer.File,
+    @UploadedFile() file: Express.Multer.File,
     @Query('bucket') bucket: string,
   ) {
     return this.s3Service.putToBucket(file, bucket);

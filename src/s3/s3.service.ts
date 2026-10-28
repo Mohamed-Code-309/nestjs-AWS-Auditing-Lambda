@@ -169,7 +169,7 @@ export class S3Service implements IAbstractStorage {
 
   //Upload a file buffer to S3
   async putToBucket(
-    file: { originalname: string; buffer: Buffer },
+    file: Express.Multer.File,
     bucket: string,
   ): Promise<string> {
     try {
@@ -180,6 +180,7 @@ export class S3Service implements IAbstractStorage {
           Bucket: bucket,
           Key: key,
           Body: file.buffer,
+          ContentType: file.mimetype
         }),
       );
       this.logger.log(`Uploaded file ${key} to bucket ${bucket}`);
