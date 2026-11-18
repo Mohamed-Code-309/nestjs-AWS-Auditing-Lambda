@@ -32,7 +32,7 @@ NestJS never calls the Lambda directly. S3 invokes it automatically each time a 
 
 `POST /s3/upload?bucket=<bucket-name>`, with the file sent as `multipart/form-data` in a field named `file`.
 
-- Endpoint: [s3.controller.ts](src/s3/s3.controller.ts#L53)
+- Endpoint: [s3.controller.ts](src/s3/s3.controller.ts#L54)
 - Implementation: `putToBucket()` in [s3.service.ts](src/s3/s3.service.ts#L171)
 
 The file is stored as `<timestamp>-<original-name>` and the endpoint returns `my-bucket/1728291234567-photo.jpg`.
@@ -154,3 +154,146 @@ The IAM user that NestJS uses (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) ne
 - Permission for S3 to invoke the Lambda: added automatically in step 3.
 
 To check what the function can access, go to **Lambda → s3-upload-logger → Configuration → Permissions → Resource summary**.
+
+## CloudTrail
+
+### Scenario: Audit S3 uploads and deletions
+
+Use CloudTrail to record who uploaded or deleted a file, when it happened, and which bucket and file were involved. NestJS then reads these events back through an endpoint.
+
+The audited operations are:
+- `PutObject`: when NestJS uploads a file to S3.
+- `DeleteObject`: when NestJS deletes a file from S3.
+
+> **CloudWatch vs CloudTrail:** CloudWatch Logs shows what your own code logged, like the Lambda in the previous scenario. CloudTrail is AWS's audit trail of API activity, so it records each call without any code from you.
+
+#### Architecture
+
+```
+NestJS  (POST /s3/upload, DELETE /s3/file)
+   │
+   │ PutObjectCommand / DeleteObjectCommand
+   ▼
+S3 Bucket
+   │
+   │ S3 data event (recorded automatically)
+   ▼
+CloudTrail  (s3-audits trail)
+   │
+   ├──► S3 bucket  (log files, the trail's storage location)
+   │
+   ▼
+CloudWatch Logs  (/aws/cloudtrail/s3-audits)
+   │
+   │ Logs Insights query
+   ▼
+NestJS  (GET /cloudwatch/s3-audit-logs)
+```
+
+#### 1. Upload or delete a file from NestJS
+
+**Upload:** `POST /s3/upload?bucket=<bucket-name>`
+- Endpoint: [s3.controller.ts](src/s3/s3.controller.ts#L54)
+- Implementation: `putToBucket()` in [s3.service.ts](src/s3/s3.service.ts#L171)
+
+**Delete:** `DELETE /s3/file?path=<bucket-name>/<file-key>`
+- Endpoint: [s3.controller.ts](src/s3/s3.controller.ts#L30)
+- Implementation: `deleteFile()` in [s3.service.ts](src/s3/s3.service.ts#L99)
+
+#### 2. Create a CloudTrail trail
+
+1. Go to **CloudTrail → Trails → Create trail**.
+2. Fill in the settings:
+
+| Setting                     | Value                                                     |
+| --------------------------- | --------------------------------------------------------- |
+| Trail name                  | `s3-audits` (or any name you like)                        |
+| Storage location            | Create a new S3 bucket, or choose an existing one         |
+| Log file SSE-KMS encryption | Disabled (for the demo)                                   |
+| Log file validation         | Disabled (for the demo)                                   |
+| CloudWatch Logs             | **Enabled**                                               |
+| Log group                   | **New** → `/aws/cloudtrail/s3-audits`                     |
+| IAM Role                    | **New** (for example `CloudTrail_CloudWatchLogs_Role`)    |
+
+> Don't use the bucket you're auditing as the trail's storage location. CloudTrail would then log its own log-file writes as uploads.
+
+The new IAM role lets CloudTrail create log streams and send events to CloudWatch Logs. You don't need to give these permissions to your NestJS IAM user.
+
+#### 3. Enable S3 data events
+
+CloudTrail has two kinds of events:
+
+| Event type                          | Examples                                       |
+| ----------------------------------- | ---------------------------------------------- |
+| Management events (bucket level)    | `CreateBucket`, `DeleteBucket`, `PutBucketPolicy` |
+| Data events (object level)          | `PutObject`, `DeleteObject`, `GetObject`       |
+
+File uploads and deletions are **data events**, and they aren't recorded by default.
+
+1. In **Events → Event type**, check **Data events**. You can keep or remove **Management events**.
+2. Under **Data event**, set:
+   - Resource type: **S3**
+   - Log selector template: **Custom**
+3. Add these **advanced event selectors** so the trail records only uploads and deletions in one bucket:
+
+| Field           | Operator      | Value                                   |
+| --------------- | ------------- | --------------------------------------- |
+| `eventName`     | equals        | `PutObject`                             |
+|                 | equals        | `DeleteObject`                          |
+| `resources.ARN` | starts with   | `arn:aws:s3:::YOUR_BUCKET_NAME/`        |
+
+The two `eventName` values are combined with OR, and the two fields are combined with AND. The trail records an event when it's a `PutObject` or `DeleteObject` **and** the file is in `YOUR_BUCKET_NAME`. Keep the trailing `/` in the ARN.
+
+> Data events cost extra. Limiting the trail to one bucket and two event names keeps the cost low.
+
+#### 4. View the events in the AWS Console
+
+| Where                                                    | What you see                                                          |
+| -------------------------------------------------------- | --------------------------------------------------------------------- |
+| **CloudTrail → Event history**                           | Management events only. `PutObject` and `DeleteObject` **won't** appear here. |
+| **CloudWatch → Logs → Log groups → `/aws/cloudtrail/s3-audits`** | Each data event as a JSON log entry.                           |
+| **The trail's S3 bucket → `AWSLogs/<account-id>/CloudTrail/...`** | The same events, saved as compressed `.json.gz` files.       |
+
+> CloudTrail doesn't deliver events right away. A new upload or delete usually takes about 5 minutes to appear, sometimes longer.
+
+#### 5. View the events through NestJS
+
+`GET /cloudwatch/s3-audit-logs`
+
+- Endpoint: [cloudwatch.controller.ts](src/cloudwatch/cloudwatch.controller.ts#L15)
+- Implementation: `getS3AuditLogs()` in [cloudwatch.service.ts](src/cloudwatch/cloudwatch.service.ts#L87)
+
+This endpoint runs a CloudWatch Logs Insights query against `/aws/cloudtrail/s3-audits`. It returns up to 100 upload and delete events from the last 24 hours, newest first:
+
+```json
+[
+  {
+    "eventName": "DeleteObject",
+    "username": "aws-user",
+    "bucket": "test-bucket-20250502",
+    "key": "1793653975988-Basement Exit 1.jpeg",
+    "fileSizeBytes": 0,
+    "eventTime": "2026-11-14T21:06:35Z",
+    "sourceIp": "154.237.234.8",
+    "success": true
+  }
+]
+```
+
+- `username` is the IAM user whose credentials made the call. Every request from NestJS uses the same IAM user, so this field doesn't show which of your app's users made the request.
+- `fileSizeBytes` is filled in only for uploads. It's `0` for deletions.
+- `success` is `false` when the request failed, and `errorCode` then explains why.
+
+> Because of CloudTrail's delivery delay (step 4), a new event can take a few minutes to show up in this endpoint.
+
+#### 6. IAM permissions
+
+The IAM user that NestJS uses needs a policy with the following permissions:
+
+| Service         | Actions                        | Resource                                                                                |
+| --------------- | ------------------------------ | --------------------------------------------------------------------------------------- |
+| S3              | `s3:PutObject`, `s3:DeleteObject` | `arn:aws:s3:::YOUR_BUCKET_NAME/*`                                                    |
+| CloudWatch Logs | `logs:StartQuery`              | `arn:aws:logs:YOUR_REGION:YOUR_ACCOUNT_ID:log-group:/aws/cloudtrail/s3-audits:*`        |
+| CloudWatch Logs | `logs:GetQueryResults`         | `*` (this action doesn't support resource-level permissions)                            |
+
+The permission for CloudTrail to write to CloudWatch Logs comes from the role created in step 2.

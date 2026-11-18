@@ -72,7 +72,7 @@ export class CloudwatchService {
           result[field.field] = field.value;
         }
       }
-      
+
       return {
         event: result.event,
         bucket: result.bucket,
@@ -80,6 +80,56 @@ export class CloudwatchService {
         fileSize_bytes: Number(result.fileSize),
         fileType: result.fileType,
         uploadedAt: result.uploadedAt,
+      };
+    });
+  }
+
+  async getS3AuditLogs() {
+    const endTime = Math.floor(Date.now() / 1000);
+    const startTime = endTime - 24 * 60 * 60; // last 24 hours
+
+    const query = `
+    fields @message, eventTime
+    | filter eventName in ["PutObject", "DeleteObject", "DeleteObjects"]
+    | sort eventTime desc
+    | limit 100
+  `;
+
+    const { queryId } = await this.logClient.send(
+      new StartQueryCommand({
+        logGroupNames: ['/aws/cloudtrail/s3-audits'],
+        startTime,
+        endTime,
+        queryString: query,
+      }),
+    );
+
+    let response;
+    do {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      response = await this.logClient.send(new GetQueryResultsCommand({ queryId }));
+    } while (response.status === 'Running' || response.status === 'Scheduled');
+
+    if (response.status !== 'Complete') {
+      throw new Error(`CloudWatch query failed: ${response.status}`);
+    }
+
+    return (response.results ?? []).map((row) => {
+      const event = JSON.parse(row.find((f) => f.field === '@message')!.value!);
+
+      return {
+        eventName: event.eventName,
+        username:
+          event.userIdentity?.userName ??
+          event.userIdentity?.sessionContext?.sessionIssuer?.userName ??
+          event.userIdentity?.type,
+        bucket: event.requestParameters?.bucketName,
+        key: event.requestParameters?.key,
+        fileSizeBytes: event.additionalEventData?.bytesTransferredIn,
+        eventTime: event.eventTime,
+        sourceIp: event.sourceIPAddress,
+        success: !event.errorCode,
+        errorCode: event.errorCode,
       };
     });
   }
