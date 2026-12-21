@@ -1,4 +1,4 @@
-import { Controller, Get } from '@nestjs/common';
+import { Controller, DefaultValuePipe, Get, ParseIntPipe, Query } from '@nestjs/common';
 import { CloudwatchService } from './cloudwatch.service';
 
 @Controller('cloudwatch')
@@ -9,5 +9,11 @@ export class CloudwatchController {
   @Get('upload-logs')
   async getUploadLogs() {
     return this.cloudwatchService.getS3UploadLogs();
+  }
+
+
+  @Get('s3-audit-logs')
+  async getS3AuditLogs() {
+    return this.cloudwatchService.getS3AuditLogs();
   }
 }
