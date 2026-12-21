@@ -1,4 +1,9 @@
-## CloudWatch
+### <a name="content">Table of contents:</a>
+1. [CloudWatch](#cw)
+1. [CloudTrail](#ct)
+1. [AWS Lambda](#lamb)
+
+## <a name="cw">CloudWatch</a>
 
 ### Scenario: Log S3 uploads with Lambda
 
@@ -35,7 +40,7 @@ NestJS never calls the Lambda directly. S3 invokes it automatically each time a 
 - Endpoint: [s3.controller.ts](src/s3/s3.controller.ts#L54)
 - Implementation: `putToBucket()` in [s3.service.ts](src/s3/s3.service.ts#L171)
 
-The file is stored as `<timestamp>-<original-name>` and the endpoint returns `my-bucket/1728291234567-photo.jpg`.
+The file is stored as `uploads/<timestamp>-<original-name>` and the endpoint returns `my-bucket/uploads/1728291234567-photo.jpg`.
 
 #### 2. Create the Lambda function
 
@@ -155,7 +160,11 @@ The IAM user that NestJS uses (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) ne
 
 To check what the function can access, go to **Lambda → s3-upload-logger → Configuration → Permissions → Resource summary**.
 
-## CloudTrail
+[Table of contents :point_up:](#content)
+
+--- 
+
+## <a name="ct">CloudTrail</a>
 
 ### Scenario: Audit S3 uploads and deletions
 
@@ -297,3 +306,200 @@ The IAM user that NestJS uses needs a policy with the following permissions:
 | CloudWatch Logs | `logs:GetQueryResults`         | `*` (this action doesn't support resource-level permissions)                            |
 
 The permission for CloudTrail to write to CloudWatch Logs comes from the role created in step 2.
+
+[Table of contents :point_up:](#content)
+
+--- 
+
+## <a name="lamb">AWS Lambda</a>
+
+### Scenario: Process S3 uploads with Lambda
+ 
+Process every file uploaded to S3 in the background with a Lambda function. The function reads the file's metadata and saves it as a JSON file in the same bucket, and NestJS reads these files back through an endpoint.
+ 
+> **This scenario vs the CloudWatch scenario:** both use an S3-triggered Lambda. The CloudWatch scenario's Lambda only writes logs. This Lambda produces a result (a JSON file per upload).
+ 
+#### Architecture
+ 
+```
+NestJS  (POST /s3/upload)
+   │
+   │ PutObjectCommand  (key: uploads/<timestamp>-<name>)
+   ▼
+S3 Bucket  (uploads/)
+   │
+   │ ObjectCreated event, prefix uploads/  (asynchronous invocation)
+   ▼
+AWS Lambda  (upload-metadata-processor)
+   │
+   ├──► CloudWatch Logs  (/aws/lambda/upload-metadata-processor)
+   │
+   │ HeadObjectCommand + PutObjectCommand
+   ▼
+S3 Bucket  (processed/<file-name>.json)
+   │
+   │ ListObjectsV2Command + GetObjectCommand
+   ▼
+NestJS  (GET /s3/files)
+```
+ 
+S3 invokes the Lambda **asynchronously**. The upload request returns as soon as the file is saved, and the processing happens in the background. NestJS never calls the Lambda directly.
+ 
+#### 1. Upload a file from NestJS
+ 
+`POST /s3/upload?bucket=<bucket-name>`, with the file sent as `multipart/form-data` in a field named `file`.
+ 
+- Endpoint: [s3.controller.ts](src/s3/s3.controller.ts#L54)
+- Implementation: `putToBucket()` in [s3.service.ts](src/s3/s3.service.ts#L171)
+ 
+The file is stored under the `uploads/` prefix as `uploads/<timestamp>-<original-name>`. The prefix is what triggers the Lambda in step 3.
+ 
+#### 2. Create the Lambda function
+ 
+1. Go to **Lambda → Create function → Author from scratch**.
+2. Function name: `upload-metadata-processor` (or any name you like).
+3. Runtime: **Node.js 22.x** (or the latest supported Node.js runtime).
+4. Permissions: keep the default execution role. It can already write logs to CloudWatch. You add the S3 permissions in step 4.
+5. Click **Create function**, put the following code in `index.mjs`, then click **Deploy**:
+ 
+```js
+import { S3Client, HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
+ 
+const s3 = new S3Client({});
+ 
+export const handler = async (event) => {
+  for (const record of event.Records) {
+    const bucket = record.s3.bucket.name;
+    // S3 URL-encodes the key in the event (spaces become "+")
+    const key = decodeURIComponent(record.s3.object.key.replace(/\+/g, ' '));
+ 
+    if (!key.startsWith('uploads/')) continue;
+ 
+    // If anything below throws, Lambda marks the run as failed and retries it
+    const head = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+    const fileName = key.substring('uploads/'.length);
+ 
+    const result = {
+      fileName,
+      bucket,
+      key,
+      size: head.ContentLength,
+      contentType: head.ContentType,
+      uploadedAt: record.eventTime,
+      processedAt: new Date().toISOString(),
+      status: 'PROCESSED',
+    };
+ 
+    await s3.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: `processed/${fileName}.json`,
+        Body: JSON.stringify(result, null, 2),
+        ContentType: 'application/json',
+      }),
+    );
+ 
+    console.log(`Processed ${key} (${head.ContentLength} bytes)`);
+  }
+};
+```
+ 
+6. Go to **Configuration → General configuration → Edit** and set **Timeout** to **30 sec**.
+ 
+#### 3. Connect S3 to the Lambda
+ 
+Follow the steps in [Connect S3 to the Lambda](#3-connect-s3-to-the-lambda) from the CloudWatch scenario, with these settings:
+ 
+| Setting     | Value                                                  |
+| ----------- | ------------------------------------------------------ |
+| Function    | `upload-metadata-processor`                            |
+| Event types | **All object create events**                           |
+| Prefix      | `uploads/` (**required**)                              |
+| Suffix      | Leave empty                                            |
+ 
+> The prefix is required. The function writes its JSON files to the same bucket. Without the prefix, each JSON file would trigger the function again, in a loop.
+ 
+> Use a different bucket from the CloudWatch scenario. Its trigger has no prefix, so it already covers `uploads/`, and S3 rejects two event notifications for the same event type with overlapping prefixes (`Configuration is ambiguously defined`).
+ 
+#### 4. IAM permissions
+ 
+The IAM user that NestJS uses needs a policy with the following permissions:
+ 
+| Service | Actions          | Resource                                         |
+| ------- | ---------------- | ------------------------------------------------ |
+| S3      | `s3:PutObject`   | `arn:aws:s3:::YOUR_BUCKET_NAME/uploads/*`        |
+| S3      | `s3:ListBucket`  | `arn:aws:s3:::YOUR_BUCKET_NAME`                  |
+| S3      | `s3:GetObject`   | `arn:aws:s3:::YOUR_BUCKET_NAME/processed/*`      |
+ 
+**Lambda execution role**
+- Writing to CloudWatch Logs: already included in the default role.
+- S3 access: add this yourself as an inline policy (**Configuration → Permissions → role name → Add permissions → Create inline policy**). Without it, every run fails with a `403` Access Denied error.
+ 
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::YOUR_BUCKET_NAME/uploads/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::YOUR_BUCKET_NAME/processed/*"
+    }
+  ]
+}
+```
+ 
+- Permission for S3 to invoke the Lambda: added automatically in step 3.
+ 
+To check what the function can access, go to **Lambda → upload-metadata-processor → Configuration → Permissions → Resource summary**.
+ 
+#### 5. View the results in the AWS Console
+ 
+Upload a new file to test. Files uploaded before the trigger was added aren't processed.
+ 
+| Where                                                                 | What you see                                              |
+| --------------------------------------------------------------------- | --------------------------------------------------------- |
+| **S3 → your bucket → `uploads/`**                                     | The original files uploaded by NestJS.                    |
+| **S3 → your bucket → `processed/`**                                   | One `<file-name>.json` per upload, created by the Lambda. |
+| **CloudWatch → Logs → Log groups → `/aws/lambda/upload-metadata-processor`** | A `Processed ...` line for each file.               |
+| **Lambda → upload-metadata-processor → Monitor**                      | Invocations, duration, error count and success rate.      |
+ 
+A successful run in the log stream looks like this:
+ 
+```
+START RequestId: 4b1e2c9a-7d3f-4e8b-a1c5-9f0d2e6b8a47 Version: $LATEST
+2026-12-21T14:20:11.512Z 4b1e2c9a-7d3f-4e8b-a1c5-9f0d2e6b8a47 INFO Processed uploads/1797862811402-photo.jpg (92549 bytes)
+END RequestId: 4b1e2c9a-7d3f-4e8b-a1c5-9f0d2e6b8a47
+```
+ 
+#### 6. View the results through NestJS
+ 
+`GET /s3/files?bucket=<bucket-name>`
+ 
+- Endpoint: [s3.controller.ts](src/s3/s3.controller.ts)
+- Implementation: `listUploadedFiles()` in [s3.service.ts](src/s3/s3.service.ts)
+ 
+This endpoint lists the files under `processed/` and returns the content of each JSON file, oldest upload first:
+ 
+```json
+[
+  {
+    "fileName": "1797862811402-photo.jpg",
+    "bucket": "test-bucket-777889",
+    "key": "uploads/1797862811402-photo.jpg",
+    "size": 92549,
+    "contentType": "image/jpeg",
+    "uploadedAt": "2026-12-21T14:20:10.870Z",
+    "processedAt": "2026-12-21T14:20:11.498Z",
+    "status": "PROCESSED"
+  }
+]
+```
+ 
+> The JSON file is created a few seconds after the upload, so a file uploaded just now may not appear right away.
+
+[Table of contents :point_up:](#content)

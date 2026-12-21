@@ -138,4 +138,9 @@ export class S3Controller {
   ) {
     return this.s3Service.mergeVideoChunks(body.bucket, body.files);
   }
+
+  @Get('files')
+  async listUploadedFiles(@Query('bucket') bucket: string) {
+    return this.s3Service.listUploadedFiles(bucket);
+  }
 }

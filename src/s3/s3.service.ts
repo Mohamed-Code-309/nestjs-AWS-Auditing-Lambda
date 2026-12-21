@@ -13,6 +13,7 @@ import {
   CompleteMultipartUploadCommand,
   ListPartsCommand,
   DeleteBucketCommand,
+  ListObjectsV2Command,
 } from '@aws-sdk/client-s3';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -63,13 +64,13 @@ export class S3Service implements IAbstractStorage {
           `Bucket <<${bucketName}>> does not exist`,
         );
       }
-      
+
       if (error.name === 'BucketNotEmpty') {
         throw new ConflictException(
           `Bucket <<${bucketName}>> is not empty`,
         );
       }
-      
+
       throw error;
     }
   }
@@ -174,7 +175,7 @@ export class S3Service implements IAbstractStorage {
   ): Promise<string> {
     try {
       const timestamp = Date.now();
-      const key = `${timestamp}-${file.originalname}`;
+      const key = `uploads/${timestamp}-${file.originalname}`;
       await this.s3Client.send(
         new PutObjectCommand({
           Bucket: bucket,
@@ -221,6 +222,7 @@ export class S3Service implements IAbstractStorage {
       );
     }
   }
+
   //-------------------------------------------------------------------------------------------------------------------
   //SIGNED-URL*********************************************************************************************************
   //-------------------------------------------------------------------------------------------------------------------
@@ -361,5 +363,21 @@ export class S3Service implements IAbstractStorage {
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   mergeVideoChunks(bucketName: string, files: Array<string>) {
     throw new Error('Method not implemented.');
+  }
+
+
+  async listUploadedFiles(bucket: string) {
+    const list = await this.s3Client.send(
+      new ListObjectsV2Command({ Bucket: bucket, Prefix: 'processed/' }),
+    );
+
+    return Promise.all(
+      (list.Contents ?? []).map(async (obj) => {
+        const res = await this.s3Client.send(
+          new GetObjectCommand({ Bucket: bucket, Key: obj.Key }),
+        );
+        return JSON.parse(await res.Body!.transformToString());
+      }),
+    );
   }
 }
